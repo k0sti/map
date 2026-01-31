@@ -1,0 +1,11 @@
+# Build output
+target/
+
+# Data files (large binary/image files)
+data/
+
+# IDE and tool configs
+.claude/
+
+# Symlinks
+obsidian

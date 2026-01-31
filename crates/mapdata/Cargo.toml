@@ -1,0 +1,12 @@
+[package]
+name = "mapdata"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tiff = "0.9"
+image = "0.25"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+jpeg2k = "0.10"
+las = { version = "0.9", features = ["laz"] }
