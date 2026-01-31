@@ -3,9 +3,13 @@ target/
 
 # Data files (large binary/image files)
 data/
+assets/
 
 # IDE and tool configs
 .claude/
 
 # Symlinks
 obsidian
+
+# Default output
+output.png

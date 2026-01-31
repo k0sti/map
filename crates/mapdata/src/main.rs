@@ -738,6 +738,253 @@ fn generate_false_color_height_image(grid: &MapGrid, output_path: &PathBuf) -> R
     Ok(())
 }
 
+// ============================================================================
+// BCF (Binary Cube Format) Output
+// ============================================================================
+
+/// BCF magic bytes
+const BCF_MAGIC: &[u8; 4] = b"BCF1";
+/// BCF version
+const BCF_VERSION: u8 = 0x01;
+
+/// Convert RGB color to a material index (0-255)
+/// Uses simple quantization to 6x6x6 color cube + grayscale
+fn rgb_to_material(r: u8, g: u8, b: u8) -> u8 {
+    // Reserve 0 for empty/air
+    // 1-216: 6x6x6 color cube
+    // 217-255: grayscale ramp
+
+    let r6 = (r as u32 * 6 / 256) as u8;
+    let g6 = (g as u32 * 6 / 256) as u8;
+    let b6 = (b as u32 * 6 / 256) as u8;
+
+    // Color cube index: 1 + r*36 + g*6 + b
+    1 + r6 * 36 + g6 * 6 + b6
+}
+
+/// Octree node for BCF generation
+enum OctreeNode {
+    /// Solid leaf with material value
+    Solid(u8),
+    /// Branch with 8 children
+    Branch(Box<[OctreeNode; 8]>),
+}
+
+/// Sample terrain at a 3D position, returns material (0 = air, >0 = solid)
+fn sample_terrain(grid: &MapGrid, x: usize, y: usize, z: usize, z_scale: f32) -> u8 {
+    if x >= grid.width || y >= grid.height {
+        return 0; // Air outside bounds
+    }
+
+    let cell = &grid.cells[y * grid.width + x];
+    let terrain_z = ((cell.height - grid.min_height) * z_scale) as usize;
+
+    if z <= terrain_z {
+        // Below or at terrain surface - solid
+        rgb_to_material(cell.color[0], cell.color[1], cell.color[2])
+    } else {
+        0 // Air above terrain
+    }
+}
+
+/// Check if a 3D region is uniform (all same material)
+fn check_region_uniform(
+    grid: &MapGrid,
+    x0: usize, y0: usize, z0: usize,
+    size: usize,
+    z_scale: f32,
+) -> Option<u8> {
+    let first = sample_terrain(grid, x0, y0, z0, z_scale);
+
+    // Sample corners and center to check uniformity
+    let samples = [
+        (x0, y0, z0),
+        (x0 + size - 1, y0, z0),
+        (x0, y0 + size - 1, z0),
+        (x0 + size - 1, y0 + size - 1, z0),
+        (x0, y0, z0 + size - 1),
+        (x0 + size - 1, y0, z0 + size - 1),
+        (x0, y0 + size - 1, z0 + size - 1),
+        (x0 + size - 1, y0 + size - 1, z0 + size - 1),
+        (x0 + size / 2, y0 + size / 2, z0 + size / 2),
+    ];
+
+    for (x, y, z) in samples {
+        if sample_terrain(grid, x.min(grid.width - 1), y.min(grid.height - 1), z, z_scale) != first {
+            return None;
+        }
+    }
+
+    Some(first)
+}
+
+/// Build octree recursively
+fn build_octree(
+    grid: &MapGrid,
+    x0: usize, y0: usize, z0: usize,
+    size: usize,
+    z_scale: f32,
+    depth: u32,
+    max_depth: u32,
+) -> OctreeNode {
+    // Check if region is uniform
+    if let Some(material) = check_region_uniform(grid, x0, y0, z0, size, z_scale) {
+        return OctreeNode::Solid(material);
+    }
+
+    // If at max depth, sample center
+    if depth >= max_depth || size <= 1 {
+        let material = sample_terrain(
+            grid,
+            (x0 + size / 2).min(grid.width - 1),
+            (y0 + size / 2).min(grid.height - 1),
+            z0 + size / 2,
+            z_scale,
+        );
+        return OctreeNode::Solid(material);
+    }
+
+    // Subdivide into 8 children
+    let half = size / 2;
+    let children: [OctreeNode; 8] = [
+        build_octree(grid, x0, y0, z0, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0 + half, y0, z0, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0, y0 + half, z0, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0 + half, y0 + half, z0, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0, y0, z0 + half, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0 + half, y0, z0 + half, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0, y0 + half, z0 + half, half, z_scale, depth + 1, max_depth),
+        build_octree(grid, x0 + half, y0 + half, z0 + half, half, z_scale, depth + 1, max_depth),
+    ];
+
+    // Check if all children are identical solids
+    if let OctreeNode::Solid(v) = &children[0] {
+        let all_same = children.iter().all(|c| matches!(c, OctreeNode::Solid(cv) if cv == v));
+        if all_same {
+            return OctreeNode::Solid(*v);
+        }
+    }
+
+    OctreeNode::Branch(Box::new(children))
+}
+
+/// Serialize octree node to BCF bytes, returns (bytes, node_count)
+fn serialize_octree(node: &OctreeNode, buffer: &mut Vec<u8>) -> usize {
+    match node {
+        OctreeNode::Solid(v) => {
+            if *v <= 127 {
+                // Inline leaf: 0VVVVVVV
+                buffer.push(*v);
+            } else {
+                // Extended leaf: 0x80 + value
+                buffer.push(0x80);
+                buffer.push(*v);
+            }
+            1
+        }
+        OctreeNode::Branch(children) => {
+            // Check if all children are solid (octa-leaves optimization)
+            let all_solid = children.iter().all(|c| matches!(c, OctreeNode::Solid(_)));
+
+            if all_solid {
+                // Octa-leaves: 0x90 + 8 values
+                buffer.push(0x90);
+                for child in children.iter() {
+                    if let OctreeNode::Solid(v) = child {
+                        buffer.push(*v);
+                    }
+                }
+                1
+            } else {
+                // Octa-pointers: serialize children first, then write pointers
+                let _start_offset = buffer.len();
+
+                // Placeholder for type byte and pointers
+                let placeholder_pos = buffer.len();
+                buffer.push(0xA2); // Type with 4-byte pointers
+                for _ in 0..8 {
+                    buffer.extend_from_slice(&[0u8; 4]);
+                }
+
+                // Serialize children and record offsets
+                let mut child_offsets = [0u32; 8];
+                let mut node_count = 1;
+
+                for (i, child) in children.iter().enumerate() {
+                    child_offsets[i] = buffer.len() as u32;
+                    node_count += serialize_octree(child, buffer);
+                }
+
+                // Write child offsets back
+                for (i, offset) in child_offsets.iter().enumerate() {
+                    let pos = placeholder_pos + 1 + i * 4;
+                    buffer[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
+                }
+
+                node_count
+            }
+        }
+    }
+}
+
+/// Generate BCF file from terrain grid
+fn generate_bcf(grid: &MapGrid, output_path: &PathBuf, depth: Option<u32>) -> Result<()> {
+    // Calculate octree size (power of 2)
+    let max_dim = grid.width.max(grid.height);
+    let xy_bits = (max_dim as f64).log2().ceil() as u32;
+
+    // Z dimension based on height range
+    let height_range = grid.max_height - grid.min_height;
+    let z_cells = (height_range / grid.resolution as f32).ceil() as usize;
+    let z_bits = (z_cells as f64).log2().ceil() as u32;
+
+    // Use max of xy and z for cubic octree
+    let auto_depth = xy_bits.max(z_bits).max(4).min(12); // Limit to reasonable depth
+    let max_depth = depth.unwrap_or(auto_depth);
+    let octree_size = 1usize << max_depth;
+
+    // Z scale: map height range to octree Z dimension
+    let z_scale = (octree_size as f32) / height_range;
+
+    println!(
+        "Building octree: {}x{}x{} (depth {}), z_scale={:.2}",
+        octree_size, octree_size, octree_size, max_depth, z_scale
+    );
+
+    // Build octree
+    let root = build_octree(grid, 0, 0, 0, octree_size, z_scale, 0, max_depth);
+
+    // Serialize to BCF
+    let mut buffer = Vec::new();
+
+    // Header placeholder (12 bytes)
+    buffer.extend_from_slice(BCF_MAGIC);
+    buffer.push(BCF_VERSION);
+    buffer.extend_from_slice(&[0u8; 3]); // Reserved
+    buffer.extend_from_slice(&[0u8; 4]); // Root offset placeholder
+
+    // Serialize octree
+    let root_offset = buffer.len() as u32;
+    let node_count = serialize_octree(&root, &mut buffer);
+
+    // Write root offset
+    buffer[8..12].copy_from_slice(&root_offset.to_le_bytes());
+
+    // Write file
+    let mut file = File::create(output_path).context("Failed to create BCF file")?;
+    file.write_all(&buffer)?;
+
+    let file_size = buffer.len();
+    println!(
+        "Saved BCF to: {} ({:.2} MB, {} nodes)",
+        output_path.display(),
+        file_size as f64 / 1_000_000.0,
+        node_count
+    );
+
+    Ok(())
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "mapdata")]
 #[command(about = "Process map height and color data into a grid format")]
@@ -773,6 +1020,14 @@ struct Args {
     /// Output false-color height PNG
     #[arg(long)]
     height_png: Option<PathBuf>,
+
+    /// Output BCF (Binary Cube Format) terrain file
+    #[arg(long)]
+    bcf: Option<PathBuf>,
+
+    /// Octree depth for BCF output (default: auto-calculated)
+    #[arg(long)]
+    bcf_depth: Option<u32>,
 }
 
 fn main() -> Result<()> {
@@ -803,6 +1058,11 @@ fn main() -> Result<()> {
     // Generate false-color height PNG if requested
     if let Some(height_path) = &args.height_png {
         generate_false_color_height_image(&grid, height_path)?;
+    }
+
+    // Generate BCF if requested
+    if let Some(bcf_path) = &args.bcf {
+        generate_bcf(&grid, bcf_path, args.bcf_depth)?;
     }
 
     println!(
