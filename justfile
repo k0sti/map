@@ -1,7 +1,8 @@
 # Map data processing recipes
 
-# Default BCF depth (9 = 512x512x512, good balance of quality and size)
+# Default octree depth (9 = 512x512x512 for BCF, 8 for CSM)
 bcf_depth := "9"
+csm_depth := "8"
 
 # Build the mapdata tool
 build:
@@ -37,12 +38,27 @@ bcf: build
     @rm -f /tmp/mapdata_tmp.png
     @echo "BCF generated: assets/processed/terrain.bcf"
 
-# Process everything including BCF
-all: assets bcf
+# Generate CSM (CubeScript) from terrain data
+csm: build
+    @echo "Generating CSM terrain (depth {{csm_depth}})..."
+    ./target/release/mapdata \
+        -e assets/processed/terrain.bin \
+        --csm assets/processed/terrain.csm \
+        --bcf-depth {{csm_depth}} \
+        -g \
+        -o /tmp/mapdata_tmp.png
+    @rm -f /tmp/mapdata_tmp.png
+    @echo "CSM generated: assets/processed/terrain.csm"
+
+# Generate both BCF and CSM
+cube: bcf csm
+
+# Process everything including cube formats
+all: assets cube
 
 # Clean processed assets
 clean-assets:
-    rm -f assets/processed/*.bin assets/processed/*.png assets/processed/*.bcf
+    rm -f assets/processed/*.bin assets/processed/*.png assets/processed/*.bcf assets/processed/*.csm
     rm -f output.png
 
 # Show asset info
@@ -63,3 +79,15 @@ test-bcf: build
         -o /tmp/mapdata_tmp.png
     @rm -f /tmp/mapdata_tmp.png
     @ls -lh assets/processed/terrain_test.bcf
+
+# Quick test CSM
+test-csm: build
+    ./target/release/mapdata \
+        -e assets/processed/terrain.bin \
+        --csm assets/processed/terrain_test.csm \
+        --bcf-depth 6 \
+        -g \
+        -o /tmp/mapdata_tmp.png
+    @rm -f /tmp/mapdata_tmp.png
+    @ls -lh assets/processed/terrain_test.csm
+    @head -20 assets/processed/terrain_test.csm
